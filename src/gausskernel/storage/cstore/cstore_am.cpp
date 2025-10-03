@@ -21,6 +21,8 @@
  *
  * ---------------------------------------------------------------------------------------
  */
+#include "storage/httplib.h"
+#include "storage/nlohmann_json.h"
 #include "postgres.h"
 #include "knl/knl_variable.h"
 #include <fcntl.h>
@@ -2384,6 +2386,7 @@ bool CStore::LoadCUDesc(
 
         /* Put magic into cudesc->magic */
         cuDescArray[loadCUDescInfoPtr->curLoadNum].magic = DatumGetUInt32(values[CUDescCUMagicAttr - 1]);
+        std::cout << "[Debug ]" << loadCUDescInfoPtr->curLoadNum << ' ' << cuDescArray[loadCUDescInfoPtr->curLoadNum].magic << '\n';
         Assert(!isnull[CUDescCUMagicAttr - 1]);
 
         found = true;
@@ -2398,6 +2401,41 @@ bool CStore::LoadCUDesc(
     systable_endscan_ordered(cudesc_scan);
     index_close(idx_rel, AccessShareLock);
     heap_close(cudesc_rel, AccessShareLock);
+
+    // 从远程读取CUDesc信息
+    httplib::Client client("localhost:8080");
+    std::string rel = RelationGetRelationName(m_relation);
+    std::stringstream ss;
+    ss << "/CUDesc" << "?rel=" << rel << "&col=" << col;
+    std::string uri = ss.str();
+    ereport(LOG, (errmsg("CUStorage Load: GET %s", uri.c_str())));
+    auto res = client.Get(uri);
+    if (!res || res->status != 200) {
+        ereport(ERROR, (errcode(ERRCODE_IO_ERROR),
+                        errmsg("HTTP GET failed for %s: status=%d", uri.c_str(), res ? res->status : -1)));
+    }
+    try {
+        // 解析JSON响应
+        auto json_res = nlohmann::json::parse(res->body);
+        auto cnt = 0;
+        // 检查API状态
+        if (json_res["status"] == "success") {
+            std::cout << "Success! Count: " << json_res["count"] << "\nData: ";
+            
+            // 打印数据数组
+            for (const auto& item : json_res["data"]) {
+                std::cout << item.get<int>() << " ";
+                cuDescArray[cnt].magic = item.get<int>();
+                std::cout << "[Debug ] after change" << cnt << ' ' << item.get<int>() << '\n';
+                cnt++;
+            }
+            std::cout << std::endl;
+        } else {
+            std::cerr << "API error: " << res->body << std::endl;
+        }
+    } catch (const nlohmann::json::parse_error& e) {
+        std::cerr << "JSON parse error: " << e.what() << "\nResponse body: " << res->body << std::endl;
+    }
 
     ADIO_RUN()
     {
